@@ -223,8 +223,9 @@ def validate_overlay(data, aliases, back):
 def projection(log, original=None):
     """Keep incoming headers from the source log, outgoing labels from TLC."""
     result = select(log)
-    if original and (result.prop, result.back, len(result.headers)) != (
+    if original and (result.prop, result.deadlock, result.back, len(result.headers)) != (
         original.prop,
+        original.deadlock,
         original.back,
         len(original.headers),
     ):
@@ -290,7 +291,7 @@ def budget(requested):
     return seconds
 
 
-def tlc(work, module, stem, workers, timeout, args):
+def tlc(work, module, stem, workers, timeout, args, *, deadlock=False):
     # Specular owns resource admission, the metadir and JVM cleanup. Leave
     # headroom after the cooperative cutoff for TLC to run POSTCONDITION.
     log = work / (stem + ".tlc.out")
@@ -312,8 +313,10 @@ def tlc(work, module, stem, workers, timeout, args):
         str(workers),
         "-t",
         str((timeout + 15 + 59) // 60),
-        "-D",
     ]
+    # Terminal states are expected in Full and at the end of a stuttering trace.
+    if deadlock:
+        cmd.append("-D")
     start = time.monotonic()
     proc = subprocess.run(
         cmd,
@@ -396,7 +399,9 @@ def run(args):
             module += extra
             (work / "PADReplay.tla").write_text(module + "====\n")
             (work / "trace.cfg").write_text(cfg.rstrip() + "\nALIAS PADShow\n")
-            log, timings["trace"] = tlc(work, "PADReplay", "trace", 1, budget(args.timeout), args)
+            log, timings["trace"] = tlc(
+                work, "PADReplay", "trace", 1, budget(args.timeout), args, deadlock=original.deadlock
+            )
             data, aliases = projection(log, original)
             if args.bad and any(n["bad"] is None for n in data["nodes"]):
                 raise ValueError("Expected a Boolean bad-state predicate")

@@ -179,7 +179,97 @@ def test_adapter_receives_only_the_rendered_brief(work: Path, adapter: Path, nam
     assert prompt.read_text() == prompts.render(
         "diagrams/BRIEF.trace", tools_dir=str(TOOLS), example_dir=str(TOOLS / "example")
     )
-    assert "diagrams/MC-2/workspace/picture.png" in output_index.render_target_index("demo", work)
+    assert "diagrams/MC-2/trace/workspace/picture.png" in output_index.render_target_index("demo", work)
+
+
+def test_repeat_skips_validated_modes_and_reuses_trace_for_simulation(
+    work: Path, adapter: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (work / "spec/output/trace 1.out").write_text("Running breadth-first search Model-Checking\n")
+    (work / "spec/output/trace 2.out").write_text("Running Random Simulation\n")
+    trace = diagramlib.DiagramConfig(adapter)
+    full = diagramlib.DiagramConfig(adapter, full=True)
+    assert len(diagramlib.run_parallel_diagrams(trace, work).successful) == 2
+    batch = diagramlib.run_parallel_diagrams(full, work)
+    assert [(r.task.variant, r.skipped) for r in batch.successful] == [("full", False), ("trace", True)]
+    index = output_index.render_target_index("demo", work)
+    for mode in ("trace", "full"):
+        assert f"diagrams/MC-1/{mode}/workspace/picture.png" in index
+        assert f"diagrams/MC-1/{mode}/workspace/CAPTION.md" in index
+    assert not (work / "diagrams/MC-2/full").exists()
+    capsys.readouterr()
+    with mock.patch.object(diagramlib, "prepare_workspace", side_effect=AssertionError("unexpected launch")):
+        for cfg in (trace, full):
+            batch = diagramlib.run_parallel_diagrams(cfg, work)
+            assert len(batch.successful) == 2
+            assert all(r.skipped and r.usage is None for r in batch.successful)
+    assert capsys.readouterr().out.count("already validated, skipping") == 4
+
+
+def test_restart_replaces_only_the_incomplete_mode(work: Path, adapter: Path) -> None:
+    (work / "spec/output/trace 1.out").write_text("Running breadth-first search Model-Checking\n")
+    trace = diagramlib.DiagramConfig(adapter)
+    full = diagramlib.DiagramConfig(adapter, full=True)
+    (saved,) = diagramlib.run_parallel_diagrams(trace, work, "MC-1").successful
+    original = adapter.read_text()
+    with adapter.open("a") as stream:
+        stream.write("touch stale ../stale\nexit 1\n")
+    (failed,) = diagramlib.run_parallel_diagrams(full, work, "MC-1").failed
+    output = failed.task.output_dir
+    assert failed.usage and (output / "workspace/stale").exists()
+    script(adapter, "test ! -e stale && test ! -e ../stale || exit 2\nexit 7")
+    (retry,) = diagramlib.run_parallel_diagrams(full, work, "MC-1").failed
+    assert retry.returncode == 7 and retry.usage is None and not retry.response
+    adapter.write_text(original)
+    (done,) = diagramlib.run_parallel_diagrams(full, work, "MC-1").successful
+    assert not done.skipped and done.task.output_dir == output
+    assert (saved.task.output_dir / "diagram.validated.json").is_file()
+    assert len(list(diagramlib.validated_diagrams(work))) == 2
+
+
+def test_changed_inputs_or_damaged_output_are_not_reused(work: Path, adapter: Path) -> None:
+    cfg = diagramlib.DiagramConfig(adapter)
+    (first,) = diagramlib.run_parallel_diagrams(cfg, work, "MC-1").successful
+    workspace = first.task.output_dir / "workspace"
+    for path in (workspace / "picture.png", work / "spec/MC.cfg"):
+        path.write_text("changed")
+        (result,) = diagramlib.run_parallel_diagrams(cfg, work, "MC-1").successful
+        assert not result.skipped
+    assert (workspace / "MC.cfg").read_text() == "changed"
+
+
+@pytest.mark.parametrize("old_tool", [False, True])
+def test_legacy_full_is_reused_only_for_full(work: Path, adapter: Path, old_tool: bool) -> None:
+    (work / "spec/output/trace 1.out").write_text("Running breadth-first search Model-Checking\n")
+    full = diagramlib.DiagramConfig(adapter, full=True)
+    (first,) = diagramlib.run_parallel_diagrams(full, work, "MC-1").successful
+    output = first.task.output_dir
+    for item in output.iterdir():
+        item.rename(output.parent / item.name)
+    output.rmdir()
+    if old_tool:
+        (output.parent / "diagram.prompt.md").write_text("run_pad.py <dir> <Module.tla>")
+    (second,) = diagramlib.run_parallel_diagrams(full, work, "MC-1").successful
+    assert second.skipped and second.task.output_dir == output.parent
+    (trace,) = diagramlib.run_parallel_diagrams(diagramlib.DiagramConfig(adapter), work, "MC-1").successful
+    assert not trace.skipped and len(list(diagramlib.validated_diagrams(work))) == 2
+
+
+def test_restart_preserves_unrelated_directory(work: Path, adapter: Path) -> None:
+    note = work / "diagrams/MC-1/trace/notes.txt"
+    note.parent.mkdir(parents=True)
+    note.write_text("keep")
+    assert diagramlib.run_parallel_diagrams(diagramlib.DiagramConfig(adapter), work, "MC-1").failed
+    assert note.read_text() == "keep"
+
+
+def test_restart_rejects_a_symlinked_mode_directory(work: Path, adapter: Path) -> None:
+    target = work / "diagrams/MC-1/trace"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(work / "spec", target_is_directory=True)
+    (result,) = diagramlib.run_parallel_diagrams(diagramlib.DiagramConfig(adapter), work, "MC-1").failed
+    assert "unsafe" in str(result.execution_error)
+    assert (work / "spec/MC.tla").is_file()
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -225,7 +315,7 @@ def test_encoded_caption_links_are_decoded_once(work: Path, adapter: Path) -> No
         )
     batch = diagramlib.run_parallel_diagrams(diagramlib.DiagramConfig(adapter), work, "MC-2")
     assert len(batch.successful) == 1
-    assert "diagrams/MC-2/workspace/Guava%20B6%2B%2520.png" in output_index.render_target_index("demo", work)
+    assert "diagrams/MC-2/trace/workspace/Guava%20B6%2B%2520.png" in output_index.render_target_index("demo", work)
 
 
 @pytest.mark.parametrize(
@@ -253,11 +343,16 @@ def test_invalid_delivery_keeps_usage_but_stays_out_of_the_index(
     assert "## Finding Diagrams" not in output_index.render_target_index("demo", work)
 
 
-def test_rate_limit_stops_queued_findings(work: Path, adapter: Path) -> None:
-    cfg = diagramlib.DiagramConfig(script(adapter, f"exit {quota.RATE_LIMIT_RC}"), max_parallel=1)
+@pytest.mark.parametrize("validated", [False, True])
+def test_rate_limit_stops_only_queued_launches(work: Path, adapter: Path, validated: bool) -> None:
+    cfg = diagramlib.DiagramConfig(adapter, max_parallel=1)
+    if validated:
+        assert diagramlib.run_parallel_diagrams(cfg, work, "MC-2").successful
+    script(adapter, f"exit {quota.RATE_LIMIT_RC}")
     batch = diagramlib.run_parallel_diagrams(cfg, work)
-    assert [r.returncode for r in batch.results] == [quota.RATE_LIMIT_RC, quota.RATE_LIMIT_RC]
-    assert not (work / "diagrams/MC-2").exists()
+    assert [r.returncode for r in batch.results] == [quota.RATE_LIMIT_RC, 0 if validated else quota.RATE_LIMIT_RC]
+    assert batch.results[1].skipped == validated
+    assert (work / "diagrams/MC-2").exists() == validated
 
 
 def test_run_pad_rejects_a_previous_dot_after_tlc_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,6 +416,7 @@ def test_full_requires_explicit_bfs(work: Path, adapter: Path, banner: str, expe
     assert text == diagramlib.render_diagram_prompt(full=mode == "full")
     assert "replay_trace.py" in text and "--search" not in text
     assert all(ref in text for ref in ("PD_Init", "PD_Next", "PD_Vars", "PD_Fair"))
+    assert ("big state spaces" in text) == (mode == "full")
     assert ("--full" in text) == (mode == "full")
     assert ("--from-trace diagram/trace.json" in text) == (mode == "full")
 
@@ -350,7 +446,7 @@ def test_batch_timeout_stops_adapter_and_skips_queue(work: Path, adapter: Path) 
     batch = diagramlib.run_parallel_diagrams(cfg, work)
     assert time.monotonic() - started < 10
     assert [r.returncode for r in batch.failed] == [124, 124]
-    assert (work / "diagrams/MC-1/started").is_file()
+    assert (work / "diagrams/MC-1/trace/started").is_file()
     assert not (work / "diagrams/MC-2").exists()
     assert not list(diagramlib.validated_diagrams(work))
 
@@ -432,6 +528,7 @@ def test_replay_binds_states_and_uses_mapping_references(
     script(
         tmp_path / "bash",
         r"""
+case " $* " in *" -D "*) exit 99 ;; esac
 cat > trace.tlc.out <<'EOF'
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
@@ -475,6 +572,70 @@ exit 12
     assert body.index("x = PADRecorded[1].PAD_f_x") < body.index("PADView!PD_Init")
     assert body.index("x' = PADRecorded[PADIndex'].PAD_f_x") < body.index("PADView!PD_Next")
     assert "<<PADView!PD_Vars, PADIndex>>" in body and "PADView!PD_Fair" in body
+
+
+@pytest.mark.parametrize("occurrence", [1, 2])
+def test_deadlock_check_only_for_selected_deadlock_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occurrence: int
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    script(
+        tmp_path / "bash",
+        r"""
+case " $* " in *" -D "*) check=yes ;; *) check=no ;; esac
+if test -f full.cfg; then
+    test "$check" = no
+    echo 'Model checking completed. No error has been found.' > full.tlc.out
+    echo '"A" [shape=box];' > graph.dot
+    exit 0
+fi
+if test "$check" = yes; then
+    echo 'Error: Deadlock reached.' > trace.tlc.out
+    echo 'Error: The behavior up to this point is:' >> trace.tlc.out
+else
+    echo 'Error: The following behavior constitutes a counter-example:' > trace.tlc.out
+fi
+cat >> trace.tlc.out <<'EOF'
+State 1: <Initial predicate>
+/\ alpha = "A"
+/\ dest = "A"
+/\ edgeLabels = {}
+
+EOF
+if test "$check" = yes; then exit 11; fi
+echo 'State 2: Stuttering' >> trace.tlc.out
+exit 13
+""",
+    )
+    (tmp_path / "MC.tla").write_text("VARIABLE x\n")
+    (tmp_path / "MC.cfg").write_text("SPECIFICATION Spec\n")
+    (tmp_path / "Drawing.tla").write_text("EXTENDS MC\n")
+    (tmp_path / "input.out").write_text(
+        "Running breadth-first search Model-Checking\n"
+        "Error: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Init>\nx = 0\n\n"
+        "Error: The following behavior constitutes a counter-example:\nState 1: <Init>\nx = 0\n\nState 2: Stuttering\n"
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            TOOLS / "replay_trace.py",
+            "Drawing.tla",
+            "--config",
+            "MC.cfg",
+            "--trace",
+            "input.out",
+            "--occurrence",
+            str(occurrence),
+            "--full",
+            "MC.cfg",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+    data = json.loads((tmp_path / "diagram/full.json").read_text())
+    assert data["loop"] == (None if occurrence == 1 else 1)
 
 
 def test_trace_parser_reads_integer_intervals() -> None:

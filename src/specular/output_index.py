@@ -230,6 +230,9 @@ def _diagram_rows(work_dir: Path, finding_links: dict[str, str]) -> list[str]:
             for i, picture in enumerate(pictures, start=1)
         )
         label = finding_links.get(finding_id, _markdown_text(finding_id))
+        mode = caption.parent.parent.name
+        if mode in ("trace", "full"):
+            label += f" ({mode.title()})"
         rows.append(f"| {label} | {links} | {_link('Caption', caption, work_dir)} |")
     return rows
 

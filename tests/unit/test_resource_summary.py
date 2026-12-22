@@ -161,7 +161,8 @@ class TestDiagramUsage(ResourceSummaryCase):
         with mock.patch("specular.resource_summary.time.monotonic", side_effect=[10.0, 100.0]):
             recorder.start_target("demo", self.work_dir)
             for i, cost in enumerate((0.5, None)):
-                path = f"diagrams/MC-{i}/diagram.usage.json"
+                mode = ("trace", "full")[i]
+                path = f"diagrams/MC-1/{mode}/diagram.usage.json"
                 recorder.note_agent(self.work_dir, self.work_dir / path)
                 self.write_json(self.work_dir, path, _normalized(session=str(i), tokens=200, cached=75, cost=cost))
             recorder.finish_target("demo")

@@ -288,8 +288,8 @@ class TestTargetIndex(OutputIndexCase):
         bug = "[Bug 1](confirmed-bugs.md#bug-1-cancelled-task-keeps-retrying)"
         self.assertEqual(rendered.count(bug), 2)
         self.assertIn(
-            f"| {bug} | [Diagram](diagrams/MC-5/workspace/final/main%20graph.png) | "
-            "[Caption](diagrams/MC-5/workspace/CAPTION.md) |",
+            f"| {bug} (Trace) | [Diagram](diagrams/MC-5/trace/workspace/final/main%20graph.png) | "
+            "[Caption](diagrams/MC-5/trace/workspace/CAPTION.md) |",
             rendered,
         )
         self.assertNotIn("intermediate.png", rendered)

@@ -4,7 +4,7 @@
 
 Draw what helps a maintainer understand one model-checking finding by showing how the violation comes about in one counterexample. A maintainer who does not read TLA+ should be able to follow it within a minute or two.
 
-How to get there is your call: the abstraction, how many pictures, whether to merge repeated steps into a loop, whether to slice, how much of the counterexample's path to show, how to lay it out. Adapt to the finding; nothing about its kind (liveness, counters, long traces, big state spaces) rules a picture out.
+How to get there is your call: the abstraction, how many pictures, whether to merge repeated steps into a loop, whether to slice, how much of the counterexample's path to show, how to lay it out. Adapt to the finding; nothing about its kind (liveness, counters, long traces) rules a picture out.
 
 ## The two fixed rules
 

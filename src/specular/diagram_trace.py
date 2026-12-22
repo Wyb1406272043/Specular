@@ -33,6 +33,7 @@ class Trace(NamedTuple):
     line: int
     back: int | None
     headers: list[str]
+    deadlock: bool = False
 
 
 def select(text: str, occurrence: int | None = None) -> Trace:
@@ -51,6 +52,7 @@ def select(text: str, occurrence: int | None = None) -> Trace:
         r"^Error: (?:Invariant|Temporal property|Action property) (\S+) (?:is|was) violated", prefix, re.M
     )
     prop = names[-1] if names else "Counterexample"
+    deadlock = re.search(r"^Error: Deadlock reached\.[ \t]*$", prefix, re.M) is not None
     body = text[start : matches[i + 1].start() if i + 1 < len(matches) else len(text)]
     states = list(HEADER.finditer(body))
     if not states or any(int(m[1]) != n for n, m in enumerate(states, 1)):
@@ -69,7 +71,7 @@ def select(text: str, occurrence: int | None = None) -> Trace:
         raise ValueError("Incomplete liveness trace")
     if back is not None and not 1 <= back <= len(states):
         raise ValueError("Invalid liveness loop target")
-    return Trace(prop, body, text.count("\n", 0, start) + 1, back, headers)
+    return Trace(prop, body, text.count("\n", 0, start) + 1, back, headers, deadlock)
 
 
 class Record(dict[object, object]):

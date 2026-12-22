@@ -4218,7 +4218,8 @@ Options:
   --codex-profile=NAME  Codex config profile (codex only)
   --agy-project=NAME  Antigravity CLI project name or ID (agy only)
 
-Outputs go to .specular-output/diagrams/<finding-id>/ without overwriting prior runs.
+Outputs go to .specular-output/diagrams/<finding-id>/<mode>/.
+Repeat runs skip validated diagrams and restart incomplete ones for the selected mode.
 """
 
     def parse_flag(self, arg: str, extra: dict[str, str | bool]) -> bool:
@@ -4246,7 +4247,7 @@ Outputs go to .specular-output/diagrams/<finding-id>/ without overwriting prior 
         return super().run([*argv, "--policy-retries=0", "--transient-resumes=0"])
 
     def check(self, ws: Workspace, names: list[str]) -> bool:
-        from specular.diagramlib import check_diagram_tools, format_diagram_mode, preview_diagrams
+        from specular.diagramlib import check_diagram_tools, plan_diagram, preview_diagrams
 
         if any(not is_safe_target_name(name) for name in names):
             print("ERROR: expected a project name for each target")
@@ -4271,10 +4272,8 @@ Outputs go to .specular-output/diagrams/<finding-id>/ without overwriting prior 
                 continue
             print(f"  {name}: {len(tasks)} reproduced model-checking finding(s)")
             for task in tasks:
-                existing = " (existing output protected)" if task.output_dir.exists() else ""
-                source, mode = task.mode(full)
-                message = format_diagram_mode(source, mode, requested_full=full)
-                print(f"    [{task.finding_id}] {message}: {task.config} -> {task.output_dir}{existing}")
+                task, message, _ = plan_diagram(task, full)
+                print(f"    [{task.finding_id}] {message}: {task.config} -> {task.output_dir}")
         return ok
 
     def run_alternate(
@@ -4320,7 +4319,11 @@ Outputs go to .specular-output/diagrams/<finding-id>/ without overwriting prior 
             finally:
                 _resource_finish_target(name)
             if _RESOURCE_RECORDER is None:
-                records = {r.task.finding_id: r.usage for r in batch.results if r.usage is not None}
+                records = {
+                    r.task.output_dir.relative_to(work_dir / "diagrams").as_posix(): r.usage
+                    for r in batch.results
+                    if r.usage is not None
+                }
                 try:
                     publish_diagram_summary(name, work_dir, records, time.monotonic() - started)
                 except (OSError, ValueError) as exc:

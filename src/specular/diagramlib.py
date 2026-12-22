@@ -72,6 +72,7 @@ class DiagramTask:
     config: Path
     trace_source: Path
     bug_description: str
+    variant: str = "trace"
 
     @property
     def counterexample(self) -> Path:
@@ -80,16 +81,16 @@ class DiagramTask:
             raise ValueError(f"{self.finding_id} requires a counterexample under spec/output/")
         return self.trace_source.relative_to("spec")
 
-    def mode(self, full: bool, workspace: Path | None = None) -> tuple[str, str]:
+    def mode(self, full: bool) -> tuple[str, str]:
         """Only an explicit BFS banner qualifies this finding for exploration."""
-        path = (workspace or self.work_dir / "spec") / self.counterexample
+        path = self.work_dir / "spec" / self.counterexample
         with path.open("r", errors="replace") as stream:
             source = search_mode(stream.read(65536))
         return source, "full" if full and source == "bfs" else "trace"
 
     @property
     def output_dir(self) -> Path:
-        return self.work_dir / "diagrams" / self.finding_id
+        return self.work_dir / "diagrams" / self.finding_id / self.variant
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,7 @@ class DiagramResult:
     usage: UsageRecord | None
     validation_error: str | None = None
     execution_error: str | None = None
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,18 +225,23 @@ def preview_diagrams(work_dir: Path, finding_id: str | None) -> list[DiagramTask
     return tasks
 
 
-def prepare_workspace(task: DiagramTask) -> Path:
-    """Publish a complete input directory. Never replace an existing diagram run."""
+def prepare_workspace(task: DiagramTask, *, restart: bool = False) -> Path:
+    """Stage fresh inputs before replacing an incomplete run of this mode."""
+    if task.variant not in ("trace", "full"):
+        raise ValueError(f"Unsafe diagram mode: {task.variant!r}")
     if not task.finding_id.startswith("MC-") or set(task.finding_id) - ID_CHARS:
         raise ValueError(f"Unsafe finding id: {task.finding_id!r}")
     _check_diagram_inputs(task)
     destination = task.output_dir / "workspace"
     _prepare_work_dir(task.work_dir, task.output_dir)
-    # A prior log or usage file must never be attributed to a new invocation.
-    if any(task.output_dir.iterdir()):
-        raise FileExistsError(f"Diagram output already exists: {task.output_dir}")
+    existing = any(task.output_dir.iterdir())
+    if existing:
+        # Only replace a previous Specular run, never an unrelated directory.
+        known = ("diagram.log", "diagram.prompt.md", "diagram.usage.json", _VALIDATED_FILES)
+        if not restart or not (destination.is_dir() or any((task.output_dir / name).is_file() for name in known)):
+            raise FileExistsError(f"Diagram output already exists: {task.output_dir}")
 
-    with tempfile.TemporaryDirectory(dir=task.output_dir) as tmp:
+    with tempfile.TemporaryDirectory(dir=task.output_dir.parent) as tmp:
         workspace = Path(tmp) / "workspace"
         workspace.mkdir()
         for source in _model_sources(task.work_dir):
@@ -244,6 +251,10 @@ def prepare_workspace(task: DiagramTask) -> Path:
             shutil.copyfile(task.work_dir / "spec" / path, workspace / path)
 
         (workspace / "BUG.md").write_text(task.bug_description, encoding="utf-8")
+        if existing:
+            # Discard all stale outputs, including the log and usage from the last attempt.
+            task.output_dir.rename(Path(tmp) / "previous")
+            task.output_dir.mkdir()
         workspace.rename(destination)
     return destination
 
@@ -413,28 +424,69 @@ def validated_diagrams(work_dir: Path) -> Iterator[tuple[str, list[Path], Path]]
         return
 
     for task in tasks:
-        output = task.output_dir
+        for mode in ("trace", "full"):
+            if delivery := _validated_diagram(replace(task, variant=mode), models):
+                saved, pictures = delivery
+                yield task.finding_id, pictures, saved.output_dir / "workspace" / "CAPTION.md"
+
+
+def _validated_diagram(
+    task: DiagramTask, models: dict[str, str] | None = None
+) -> tuple[DiagramTask, list[Path]] | None:
+    """Use the same input and deliverable checks for the index and repeat runs."""
+    work_dir = task.work_dir
+    output = task.output_dir
+    try:
+        # Older runs shared one directory. The original run_pad.py brief always explored the state space.
+        if not output.exists() and _safe_regular_file(work_dir, output.parent / _VALIDATED_FILES):
+            prompt = _read_safe_file(work_dir, output.parent / "diagram.prompt.md")
+            full = "--from-trace" in prompt or "run_pad.py" in prompt
+            if full != (task.variant == "full") or (not full and "replay_trace.py" not in prompt):
+                return None
+            task = replace(task, variant="")
+            output = task.output_dir
         workspace = output / "workspace"
-        try:
-            manifest = json.loads(_read_safe_file(work_dir, output / _VALIDATED_FILES))
-            if not isinstance(manifest, dict):
-                continue
-            # Older manifests listed only deliverables. Compare their original workspace inputs.
-            files = manifest.get("files", manifest)
-            fingerprint = manifest.get("inputs") if "files" in manifest else _input_fingerprint(task)
-            if not isinstance(files, dict) or fingerprint != _input_fingerprint(task, current_models=models):
-                continue
-            pictures = [workspace / name for name in files if name.endswith(".png")]
-            if not pictures or _diagram_manifest(workspace, pictures) != files:
-                continue
-        except (OSError, ValueError, RecursionError):
-            continue
-        yield task.finding_id, pictures, workspace / "CAPTION.md"
+        manifest = json.loads(_read_safe_file(work_dir, output / _VALIDATED_FILES))
+        if not isinstance(manifest, dict):
+            return None
+        if models is None:
+            models = {p.name: runtime.digest(p) for p in _model_sources(work_dir)}
+        # Older manifests listed only deliverables. Compare their original workspace inputs.
+        files = manifest.get("files", manifest)
+        fingerprint = manifest.get("inputs") if "files" in manifest else _input_fingerprint(task)
+        if not isinstance(files, dict) or fingerprint != _input_fingerprint(task, current_models=models):
+            return None
+        pictures = [workspace / name for name in files if name.endswith(".png")]
+        if not pictures or _diagram_manifest(workspace, pictures) != files:
+            return None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return task, pictures
 
 
-def run_diagram(cfg: DiagramConfig, task: DiagramTask) -> DiagramResult:
+def plan_diagram(task: DiagramTask, full: bool) -> tuple[DiagramTask, str, bool]:
+    """Resolve fallback before looking for a reusable diagram."""
+    _check_diagram_inputs(task)
+    source, mode = task.mode(full)
+    task = replace(task, variant=mode)
+    message = format_diagram_mode(source, mode, requested_full=full)
+    if delivery := _validated_diagram(task):
+        saved, _ = delivery
+        return saved, f"{message} (already validated, skipping)", True
+    if task.output_dir.exists():
+        message += " (starting over)"
+    return task, message, False
+
+
+def run_diagram(cfg: DiagramConfig, task: DiagramTask, *, rate_limited: bool = False) -> DiagramResult:
     """Invoke the adapter once with the rendered brief and account for this finding only."""
     deadline = cfg.deadline if cfg.deadline is not None else time.monotonic() + cfg.timeout
+    task, message, skip = plan_diagram(task, cfg.full)
+    if rate_limited and not skip:
+        return DiagramResult(task, quota.RATE_LIMIT_RC, "", None, execution_error="Not started after rate limit")
+    print(f"    [{task.finding_id}] {message}")
+    if skip:
+        return DiagramResult(task, 0, "", None, skipped=True)
     if time.monotonic() >= deadline:
         return DiagramResult(task, 124, "", None, execution_error="Diagram deadline reached before launch")
     adapter = cfg.adapter.absolute()
@@ -443,11 +495,8 @@ def run_diagram(cfg: DiagramConfig, task: DiagramTask) -> DiagramResult:
     if not os.access(adapter, os.X_OK):
         raise PermissionError(f"Diagram adapter is not executable: {adapter}")
 
-    workspace = prepare_workspace(task).absolute()
-    source, mode = task.mode(cfg.full, workspace)
-    message = format_diagram_mode(source, mode, requested_full=cfg.full)
-    print(f"    [{task.finding_id}] {message}")
-    prompt = render_diagram_prompt(full=mode == "full")
+    workspace = prepare_workspace(task, restart=True).absolute()
+    prompt = render_diagram_prompt(full=task.variant == "full")
     # Capture the copied inputs before the agent adds its own modules.
     fingerprint = _input_fingerprint(task)
     output = workspace.parent
@@ -463,7 +512,7 @@ def run_diagram(cfg: DiagramConfig, task: DiagramTask) -> DiagramResult:
         f"--log={log}",
     ]
     env = _diagram_environment(workspace)
-    env.update(SPECULAR_DIAGRAM_MODE=mode, SPECULAR_DIAGRAM_DEADLINE=str(deadline))
+    env.update(SPECULAR_DIAGRAM_MODE=task.variant, SPECULAR_DIAGRAM_DEADLINE=str(deadline))
     try:
         tlc_tasks.prepare_environment(env, log, SPECULAR_ROOT)
         _resource_note_agent(task.work_dir, log)
@@ -513,7 +562,7 @@ def run_parallel_diagrams(cfg: DiagramConfig, work_dir: Path, finding_id: str | 
     if cfg.max_parallel < 1:
         raise ValueError("max_parallel must be at least 1")
     try:
-        # Check individual inputs in prepare_workspace so one bad config only fails its finding.
+        # Check individual inputs per task so one bad config only fails its finding.
         tasks = _diagram_tasks(work_dir, finding_id)
     except (OSError, ValueError) as exc:
         print(f"WARNING: cannot load diagram tasks: {exc}", file=sys.stderr)
@@ -525,10 +574,8 @@ def run_parallel_diagrams(cfg: DiagramConfig, work_dir: Path, finding_id: str | 
     rate_limited = threading.Event()
 
     def run_one(task: DiagramTask) -> DiagramResult:
-        if rate_limited.is_set():
-            return DiagramResult(task, quota.RATE_LIMIT_RC, "", None, execution_error="Not started after rate limit")
         try:
-            result = run_diagram(cfg, task)
+            result = run_diagram(cfg, task, rate_limited=rate_limited.is_set())
         except Exception as exc:
             return DiagramResult(task, 1, "", None, execution_error=str(exc) or type(exc).__name__)
         if result.returncode == quota.RATE_LIMIT_RC:
@@ -542,5 +589,6 @@ def run_parallel_diagrams(cfg: DiagramConfig, work_dir: Path, finding_id: str | 
     for result in batch.failed:
         reason = result.validation_error or result.execution_error
         print(f"WARNING: diagram [{result.task.finding_id}] INCOMPLETE ({reason})", file=sys.stderr)
-    print(f"Diagrams: {len(batch.successful)} completed, {len(batch.failed)} incomplete")
+    skipped = sum(result.skipped for result in batch.results)
+    print(f"Diagrams: {len(batch.successful) - skipped} completed, {skipped} skipped, {len(batch.failed)} incomplete")
     return batch

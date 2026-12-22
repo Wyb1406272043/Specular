@@ -343,7 +343,7 @@ With `--full-diagrams` or `--full`, Specular checks each finding separately. If 
 
 Both commands accept `--diagram-timeout=N` for the entire diagram batch (default 1200 seconds). Exploration stops early to allow time for rendering. If exploration times out, the agent can use the partial results and the saved counterexample to draw the diagram. If the batch deadline is reached, unfinished diagrams are marked as incomplete.
 
-Omit `--finding` to select all reproduced model-checking findings. Use `--check` to verify inputs and tools or `--dry-run` to preview findings and output paths. Specular does not overwrite existing diagrams.
+Omit `--finding` to select all reproduced model-checking findings. Use `--check` to verify inputs and tools or `--dry-run` to preview findings and output paths. Trace and Full use separate directories. Repeat runs skip validated diagrams with unchanged inputs and start over for incomplete or outdated diagrams.
 
 The predicate-action diagrams are based on Leslie Lamport's *TLA in Pictures* (1995). We thank Markus Kuppe for his exploratory prototype.
 
@@ -415,7 +415,7 @@ runs/<run-id>/
     ├── .specular-output/
     │   ├── index.md
     │   ├── summary.md       # Per-target results and resource usage
-    │   ├── diagrams/<finding-id>/workspace/  # Optional finding diagrams
+    │   ├── diagrams/<finding-id>/<mode>/workspace/  # Optional finding diagrams
     │   └── ...             # Existing phase outputs stay in place
     ├── source/          # --keep-original only
     └── changes.patch   # --keep-original only

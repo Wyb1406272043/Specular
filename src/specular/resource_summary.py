@@ -1074,8 +1074,8 @@ def publish_diagram_summary(
         diagrams.runtime_observed = True
     else:
         diagrams.runtime_incomplete = True
-    for finding_id, record in records.items():
-        relative = f"diagrams/{finding_id}/diagram.usage.json"
+    for directory, record in records.items():
+        relative = f"diagrams/{directory}/diagram.usage.json"
         ResourceSummaryTracker._accumulate_record(state, DIAGRAMS.key, relative, record)
     _publish_standalone(state, work_dir, diagrams_enabled=True)
 
@@ -1982,7 +1982,7 @@ def _usage_attempt(relative: str) -> int:
 
 def _allowed_canonical_usage_path(phase: str, relative: str) -> bool:
     if phase == DIAGRAMS.key:
-        return re.fullmatch(r"diagrams/MC-[A-Za-z0-9._-]+/diagram\.usage\.json", relative) is not None
+        return re.fullmatch(r"diagrams/MC-[A-Za-z0-9._-]+/(?:trace/|full/)?diagram\.usage\.json", relative) is not None
     if relative in PHASE_BY_KEY[phase].static_sources:
         return True
     parts = PurePosixPath(relative).parts
